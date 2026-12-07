@@ -4,6 +4,7 @@
 from pathlib import Path
 import argparse
 import json
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ from sklearn.linear_model import Ridge
 from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from statsmodels.tsa.stattools import adfuller, kpss
 
 from features import build_dataset, feature_columns
 from modeling import MeanModel, time_series_cv, walk_forward
@@ -145,11 +147,28 @@ def main():
     rows, predictions, diagnostics = [], [], []
     for h in HORIZONS:
         y, _ = targets(close, h)
-        valid = y.dropna()
-        diagnostics.append({"horizon": h, "n": len(valid),
-                            "n_nonoverlap": len(nonoverlap(valid.index, h)),
-                            "mean": valid.mean(), "std": valid.std(),
-                            "lag1_autocorr": valid.autocorr()})
+        # Описательная статистика до и после начала теста.
+        # Для train исключаем таргеты, ещё не известные на начало теста.
+        samples = {
+            "all": y.dropna(),
+            "train": y.loc[y.index <= start - pd.Timedelta(days=h)].dropna(),
+            "test": y.loc[y.index >= start].dropna(),
+        }
+        for period, valid in samples.items():
+            windows = valid.loc[nonoverlap(valid.index, h)]
+            adf_p, kpss_p = np.nan, np.nan
+            # 50 — эвристический порог для отказа от тестов при малой выборке,
+            # а не гарантия достаточной мощности.
+            if len(windows) >= 50 and windows.std() > 0:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    adf_p = adfuller(windows, autolag="AIC")[1]
+                    kpss_p = kpss(windows, regression="c", nlags="auto")[1]
+            diagnostics.append({"horizon": h, "period": period, "n": len(valid),
+                                "n_nonoverlap": len(windows),
+                                "mean": valid.mean(), "std": valid.std(),
+                                "lag1_autocorr": valid.autocorr(),
+                                "ADF_p_nonoverlap": adf_p, "KPSS_p_nonoverlap": kpss_p})
         results, details = evaluate(X, close, h, start)
         rows.extend(results)
         predictions.extend(details)

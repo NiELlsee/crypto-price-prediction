@@ -556,5 +556,5 @@ ORM, авторизации, контейнеризации, миграций, �
 до cutoff CSV дало совпадающие параметры и прогноз. Реальный HTTP-сценарий
 через Uvicorn проверен: /health 200, /info 200, POST /forward 201, /history 200,
 DELETE /history 401 без JWT и 200 с JWT. Тестовая БД — SQLite с миграцией Alembic.
-Dockerfile и Compose с PostgreSQL подготовлены; для подтверждения
-контейнерного запуска требуется отдельная проверка в Docker.
+Контейнерная проверка также успешно прошла в [GitHub Actions](https://github.com/NiELlsee/crypto-price-prediction/actions/runs/51597281509):
+Docker Compose поднял PostgreSQL и FastAPI; проверены USER, модель, история, JWT.

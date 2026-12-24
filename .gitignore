@@ -11,3 +11,14 @@ data/raw/*
 data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
+
+
+# ML-service: local credentials and state
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

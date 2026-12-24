@@ -34,9 +34,11 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import subprocess
+          import time
           import urllib.request
           from pathlib import Path
-          from urllib.error import HTTPError
+          from urllib.error import HTTPError, URLError
 
           def call(method, route, payload=None, token=None):
               headers = {"Content-Type": "application/json"}
@@ -53,24 +55,53 @@ jobs:
               except HTTPError as exc:
                   return exc.code, json.load(exc)
 
+          def restart_api():
+              subprocess.run(["docker", "compose", "restart", "api"], check=True)
+              deadline = time.monotonic() + 90
+              while time.monotonic() < deadline:
+                  try:
+                      if call("GET", "/health")[0] == 200:
+                          return
+                  except (URLError, TimeoutError):
+                      pass
+                  time.sleep(1)
+              raise RuntimeError("API did not become ready after restart")
+
           assert call("GET", "/health")[0] == 200
           assert call("GET", "/info")[0] == 200
           sample = json.loads(Path("examples/forward.json").read_text())
-          status, result = call("POST", "/forward", sample)
-          assert status == 201 and result["volatility_7d"] > 0
-          status, page = call("GET", "/history?limit=1")
-          assert status == 200 and page["total"] == 1
-          assert page["items"][0]["id"] == result["id"]
+          results = []
+          for _ in range(2):
+              status, result = call("POST", "/forward", sample)
+              assert status == 201 and result["volatility_7d"] > 0
+              results.append(result)
+
+          # История должна пережить перезапуск приложения на той же БД.
+          restart_api()
+          query = "/history?limit=1&model_version=" + result["model_version"]
+          for offset, expected in enumerate(reversed(results)):
+              status, page = call("GET", query + "&offset=" + str(offset))
+              assert status == 200 and page["total"] == 2
+              assert page["items"][0]["id"] == expected["id"]
+          assert call("GET", "/history?model_version=absent")[1]["items"] == []
+          assert call("GET", "/history?limit=0")[0] == 422
+          assert call("GET", "/history?offset=-1")[0] == 422
           assert call("DELETE", "/history")[0] == 401
+          assert call("DELETE", "/history", token="bad")[0] == 401
+          assert call("GET", "/history")[1]["total"] == 2
+
           status, auth = call("POST", "/token", {
               "username": os.environ["ADMIN_USERNAME"],
               "password": os.environ["ADMIN_PASSWORD"],
           })
           assert status == 200
           assert call("DELETE", "/history", token=auth["access_token"]) == (
-              200, {"deleted": 1}
+              200, {"deleted": 2}
           )
-          print("Docker/PostgreSQL: health, inference, persistence and JWT OK")
+          restart_api()
+          status, history = call("GET", "/history")
+          assert status == 200 and history["total"] == 0 and history["items"] == []
+          print("Docker/PostgreSQL: inference, pagination, JWT and persistence across restarts OK")
           PY
       - name: Clean up disposable test containers
         if: always()

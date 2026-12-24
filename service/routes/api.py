@@ -30,6 +30,7 @@ from service.schemas import (
 router = APIRouter()
 Db = Annotated[Session, Depends(get_db)]
 Config = Annotated[Settings, Depends(get_settings)]
+CurrentUser = Annotated[str, Depends(require_jwt)]
 UNAVAILABLE: dict[int | str, dict[str, Any]] = {503: {"model": ErrorResponse}}
 UNAUTHORIZED: dict[int | str, dict[str, Any]] = {401: {"model": ErrorResponse}}
 
@@ -137,9 +138,9 @@ def token(data: LoginRequest, settings: Config) -> TokenResponse:
 
 @router.delete(
     "/history", response_model=DeletedResponse, tags=["Predictions"],
-    dependencies=[Depends(require_jwt)], responses={**UNAUTHORIZED, **UNAVAILABLE},
+    responses={**UNAUTHORIZED, **UNAVAILABLE},
 )
-def purge_history(db: Db) -> DeletedResponse:
+def purge_history(db: Db, _current_user: CurrentUser) -> DeletedResponse:
     try:
         return DeletedResponse(deleted=delete_history(db))
     except SQLAlchemyError as exc:

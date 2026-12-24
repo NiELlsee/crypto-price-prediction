@@ -1,7 +1,10 @@
+from datetime import datetime, timedelta, timezone
 from math import isclose
 
+import jwt
 from fastapi.testclient import TestClient
 
+from service.auth import ISSUER
 from service.config import Settings
 from service.main import create_app
 from service.model import ModelArtifact
@@ -9,7 +12,11 @@ from service.schemas import ForwardRequest
 
 
 def test_info_and_health(client: TestClient) -> None:
-    assert client.get("/info").json()["symbol"] == "SOLUSDT"
+    response = client.get("/info")
+    assert response.status_code == 200
+    assert response.json()["symbol"] == "SOLUSDT"
+    assert response.json()["description"]
+    assert response.json()["model_ready"] is True
     assert client.get("/health").json()["status"] == "ok"
     assert client.get("/models").json()["version"] == "synthetic-test"
     assert client.get("/docs").status_code == 200
@@ -20,7 +27,8 @@ def test_validation(client: TestClient, body: dict) -> None:
     assert client.post("/forward", json={}).status_code == 422
     body["past_rms_30"] = -0.02
     assert client.post("/forward", json=body).status_code == 422
-    assert client.get("/history?limit=0").status_code == 422
+    for query in ("limit=0", "limit=-1", "offset=-1"):
+        assert client.get(f"/history?{query}").status_code == 422
 
 
 def test_prediction_persistence_and_filters(
@@ -70,3 +78,75 @@ def test_missing_model(settings: Settings, body: dict) -> None:
         assert client.get("/info").status_code == 200
         assert client.get("/health").status_code == 503
         assert client.post("/forward", json=body).status_code == 503
+
+
+def test_consecutive_filtered_pages(client: TestClient, body: dict) -> None:
+    matching_ids = []
+    # Четыре подходящих записи и одна более новая, которую фильтр исключает.
+    for day in ("2026-11-02", "2026-11-03", "2026-11-02", "2026-11-03", "2026-11-04"):
+        response = client.post("/forward", json={**body, "as_of": day})
+        assert response.status_code == 201
+        if day != "2026-11-04":
+            matching_ids.append(response.json()["id"])
+
+    common = {"to_date": "2026-11-03", "model_version": "synthetic-test", "limit": 2}
+    pages = []
+    for offset in (0, 2):
+        response = client.get("/history", params={**common, "offset": offset})
+        assert response.status_code == 200
+        page = response.json()
+        assert page["total"] == 4 and len(page["items"]) == 2
+        pages.extend(item["id"] for item in page["items"])
+    assert pages == sorted(matching_ids, reverse=True)
+    assert len(set(pages)) == 4
+    assert client.get("/history", params={**common, "offset": 4}).json()["items"] == []
+    empty = client.get("/history", params={"model_version": "no-such-model"}).json()
+    assert empty["total"] == 0 and empty["items"] == []
+
+
+def test_jwt_and_changes_survive_restart(settings: Settings, body: dict) -> None:
+    # Первый экземпляр приложения записывает прогноз.
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/forward", json=body)
+        assert response.status_code == 201
+        saved = response.json()
+
+    # Новый экземпляр с той же БД должен видеть прогноз после перезапуска.
+    with TestClient(create_app(settings)) as client:
+        before = client.get("/history").json()
+        assert before["total"] == 1 and before["items"] == [saved]
+        now = datetime.now(timezone.utc)
+        claims = {
+            "sub": settings.admin_username, "iss": ISSUER,
+            "iat": now - timedelta(minutes=2), "exp": now - timedelta(minutes=1),
+        }
+        secret = settings.jwt_secret.get_secret_value()
+        expired = jwt.encode(claims, secret, algorithm="HS256")
+        wrong_signature = jwt.encode(
+            {**claims, "exp": now + timedelta(minutes=5)},
+            "different-test-secret-" * 3, algorithm="HS256",
+        )
+        for headers in ({}, {"Authorization": "Bearer bad"},
+                        {"Authorization": f"Bearer {expired}"},
+                        {"Authorization": f"Bearer {wrong_signature}"}):
+            assert client.delete("/history", headers=headers).status_code == 401
+            assert client.get("/history").json() == before
+
+        login = client.post("/token", json={
+            "username": settings.admin_username,
+            "password": settings.admin_password.get_secret_value(),
+        })
+        assert login.status_code == 200
+        token = login.json()["access_token"]
+        payload = jwt.decode(token, secret, algorithms=["HS256"], issuer=ISSUER)
+        assert payload["sub"] == settings.admin_username
+        assert payload["exp"] - payload["iat"] == settings.token_ttl_minutes * 60
+        response = client.delete("/history", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200 and response.json() == {"deleted": 1}
+        assert client.get("/history").json()["items"] == []
+
+    # После следующего перезапуска запись не появляется снова.
+    with TestClient(create_app(settings)) as client:
+        history = client.get("/history").json()
+        assert history["total"] == 0 and history["items"] == []
+        assert client.get(f"/history/{saved['id']}").status_code == 404

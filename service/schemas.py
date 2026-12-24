@@ -102,7 +102,7 @@ class ModelInfo(BaseModel):
     version: str
     trained_until: date
     feature_names: list[str]
-    return_model: str = "Ridge (1 day, alpha=100)"
+    return_model: str = "RandomForest (1 day, 100 trees, depth=3)"
     volatility_model: str = "RidgeLogRatio (7 days, alpha=10000)"
     return_training_rows: int
     volatility_training_rows: int

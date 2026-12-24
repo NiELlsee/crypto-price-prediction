@@ -1,8 +1,9 @@
-"""Инференс обученных Ridge-моделей из безопасного JSON-артефакта."""
+"""Инференс Random Forest и RidgeLogRatio из безопасного JSON-артефакта."""
 
 from datetime import date
 from math import exp, fsum, isfinite
 from pathlib import Path
+from struct import pack, unpack
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
@@ -39,13 +40,61 @@ class LinearModel(BaseModel):
         )
 
 
+class DecisionTree(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    children_left: list[int]
+    children_right: list[int]
+    features: list[int]
+    thresholds: list[FiniteFloat]
+    values: list[FiniteFloat]
+
+    @model_validator(mode="after")
+    def check_tree(self) -> "DecisionTree":
+        size = len(self.values)
+        if not size or any(len(array) != size for array in (
+            self.children_left, self.children_right, self.features, self.thresholds
+        )):
+            raise ValueError("Invalid tree arrays")
+        for i, (left, right, feature) in enumerate(
+            zip(self.children_left, self.children_right, self.features, strict=True)
+        ):
+            if left == right == -1:
+                if feature != -2:
+                    raise ValueError("Invalid leaf")
+            elif not (i < left < size and i < right < size and left != right and feature >= 0):
+                raise ValueError("Invalid tree branch")
+        return self
+
+    def predict(self, values: list[float]) -> float:
+        node = 0
+        while self.children_left[node] != -1:
+            if values[self.features[node]] <= self.thresholds[node]:
+                node = self.children_left[node]
+            else:
+                node = self.children_right[node]
+        return self.values[node]
+
+
+class ForestModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    trees: list[DecisionTree] = Field(min_length=100, max_length=100)
+    training_rows: int = Field(ge=1)
+
+    def predict(self, values: list[float]) -> float:
+        # sklearn переводит вход RandomForestRegressor в float32 перед сплитами.
+        values32 = [float(unpack("f", pack("f", value))[0]) for value in values]
+        return fsum(tree.predict(values32) for tree in self.trees) / len(self.trees)
+
+
 class ModelArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     version: str
     trained_until: date
     feature_names: list[str]
-    return_regressor: LinearModel
+    return_regressor: ForestModel
     volatility_regressor: LinearModel
 
     @model_validator(mode="after")
@@ -57,9 +106,11 @@ class ModelArtifact(BaseModel):
         names = set(self.feature_names)
         if names not in (expected, expected | optional) or len(names) != len(self.feature_names):
             raise ValueError("Invalid feature list")
-        if any(len(m.coefficients) != len(names)
-               for m in (self.return_regressor, self.volatility_regressor)):
+        if len(self.volatility_regressor.coefficients) != len(names):
             raise ValueError("Invalid coefficient count")
+        for tree in self.return_regressor.trees:
+            if any(feature >= len(names) for feature in tree.features):
+                raise ValueError("Invalid tree feature index")
         return self
 
     @classmethod

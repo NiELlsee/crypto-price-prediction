@@ -40,9 +40,12 @@ def test_train_from_csv(tmp_path: Path) -> None:
         path.write_text("\n".join(path.read_text().splitlines()[:-9]) + "\n")
     earlier_artifact, earlier_sample = train(tmp_path, str(cutoff))
     np.testing.assert_allclose(earlier_artifact.predict(earlier_sample), prediction)
-    np.testing.assert_allclose(
-        artifact.return_regressor.coefficients, earlier_artifact.return_regressor.coefficients,
-    )
+    for a, b in zip(
+        artifact.return_regressor.trees, earlier_artifact.return_regressor.trees, strict=True
+    ):
+        assert a.features == b.features
+        np.testing.assert_allclose(a.thresholds, b.thresholds)
+        np.testing.assert_allclose(a.values, b.values)
     np.testing.assert_allclose(
         artifact.volatility_regressor.coefficients,
         earlier_artifact.volatility_regressor.coefficients,

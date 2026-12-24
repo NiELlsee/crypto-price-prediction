@@ -48,7 +48,7 @@ Model = Annotated[ModelArtifact, Depends(get_model)]
 def info(request: Request) -> InfoResponse:
     return InfoResponse(
         service="SOL forecasting API",
-        description="SOLUSDT: one-day log return and seven-day RMS volatility (Ridge models).",
+        description="SOLUSDT: one-day log return and seven-day RMS volatility (Random Forest and RidgeLogRatio).",
         model_ready=request.app.state.model is not None,
         warning="Experimental research only. Robust return forecast skill is not established.",
     )

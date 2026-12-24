@@ -15,7 +15,7 @@ from service.config import Settings
 from service.main import create_app
 from service.model import ModelArtifact
 from service.schemas import MarketFeatures
-from service.train import fit_linear
+from service.train import fit_forest, fit_linear
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def artifact() -> ModelArtifact:
     y = pd.Series(0.01 * x["r_lag0"] - 0.02 * x["r_lag1"])
     return ModelArtifact(
         version="synthetic-test", trained_until=date(2026, 11, 2), feature_names=names,
-        return_regressor=fit_linear(x, y, 100),
+        return_regressor=fit_forest(x, y),
         volatility_regressor=fit_linear(x, y, 10000),
     )
 

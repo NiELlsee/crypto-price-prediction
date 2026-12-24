@@ -9,12 +9,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from service.config import ROOT
-from service.model import LinearModel, ModelArtifact
+from service.model import DecisionTree, ForestModel, LinearModel, ModelArtifact
 from service.schemas import ForwardRequest
 from src.features import build_dataset, feature_columns
 
@@ -35,6 +36,35 @@ def fit_linear(x: pd.DataFrame, y: pd.Series, alpha: float) -> LinearModel:
     np.testing.assert_allclose(
         pipe.predict(x.tail(10)),
         [model.predict(row.tolist()) for row in x.tail(10).to_numpy()],
+        rtol=1e-10, atol=1e-12,
+    )
+    return model
+
+
+def fit_forest(x: pd.DataFrame, y: pd.Series) -> ForestModel:
+    if len(x) < 100:
+        raise ValueError("At least 100 complete training observations required")
+    # Те же гиперпараметры, что у лучшего Random Forest на 1 дне
+    # в расширенном эксперименте чекпойнта 3.
+    forest = RandomForestRegressor(
+        n_estimators=100, max_depth=3, min_samples_leaf=10, random_state=42, n_jobs=1,
+    )
+    forest.fit(x, y)
+    trees = [
+        DecisionTree(
+            children_left=tree.tree_.children_left.tolist(),
+            children_right=tree.tree_.children_right.tolist(),
+            features=tree.tree_.feature.tolist(),
+            thresholds=tree.tree_.threshold.tolist(),
+            values=tree.tree_.value[:, 0, 0].tolist(),
+        )
+        for tree in forest.estimators_
+    ]
+    model = ForestModel(trees=trees, training_rows=len(x))
+    # Сравниваем sklearn с экспортированными деревьями на всей обучающей выборке.
+    np.testing.assert_allclose(
+        forest.predict(x),
+        [model.predict(row.tolist()) for row in x.to_numpy()],
         rtol=1e-10, atol=1e-12,
     )
     return model
@@ -64,23 +94,27 @@ def train(raw: Path, end: str) -> tuple[ModelArtifact, ForwardRequest]:
 
     # Цели считаются только на свечах до cutoff: последние 1/7 дней не
     # используются для обучения соответствующей модели.
-    def fit_target(target: pd.Series, horizon: int, alpha: float) -> LinearModel:
+    def target_table(target: pd.Series, horizon: int) -> pd.DataFrame:
         table = (
             features.join(target.rename("target"))
             .loc[:cutoff - pd.Timedelta(days=horizon)]
             .replace([np.inf, -np.inf], np.nan).dropna()
         )
-        return fit_linear(table[names], table["target"], alpha)
+        return table
 
-    return_regressor = fit_target(target_return, 1, 100.0)
-    volatility_regressor = fit_target(target_vol, 7, 10000.0)
+    return_table = target_table(target_return, 1)
+    volatility_table = target_table(target_vol, 7)
+    return_regressor = fit_forest(return_table[names], return_table["target"])
+    volatility_regressor = fit_linear(
+        volatility_table[names], volatility_table["target"], 10000.0,
+    )
     # Отпечаток параметров обучения позволяет отличать версии при повторном fit.
     fingerprint = hashlib.sha256(
         (return_regressor.model_dump_json() + volatility_regressor.model_dump_json()
          + ",".join(names)).encode()
     ).hexdigest()[:12]
     artifact = ModelArtifact(
-        version=f"ridge-{cutoff.date()}-{fingerprint}",
+        version=f"rf-ridge-{cutoff.date()}-{fingerprint}",
         trained_until=cutoff.date(), feature_names=names,
         return_regressor=return_regressor,
         volatility_regressor=volatility_regressor,

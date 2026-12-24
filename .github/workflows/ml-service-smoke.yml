@@ -1,0 +1,77 @@
+name: ML service Docker smoke test
+
+on:
+  push:
+    branches: [checkpoint-4]
+  pull_request:
+    branches: [checkpoint-3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create temporary settings
+        run: |
+          umask 077
+          printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\nADMIN_USERNAME=admin\nADMIN_PASSWORD=%s\nTOKEN_TTL_MINUTES=30\n' \
+            "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env
+      - name: Build and start PostgreSQL and API
+        run: |
+          docker compose config --quiet
+          docker compose up --build --wait --wait-timeout 180
+          test "$(docker compose exec -T api id -u)" != 0
+      - name: Check real inference, database and JWT
+        run: |
+          set -a
+          . ./.env
+          set +a
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+          from urllib.error import HTTPError
+
+          def call(method, route, payload=None, token=None):
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              req = urllib.request.Request(
+                  "http://127.0.0.1:8000" + route,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  method=method, headers=headers,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as res:
+                      return res.status, json.load(res)
+              except HTTPError as exc:
+                  return exc.code, json.load(exc)
+
+          assert call("GET", "/health")[0] == 200
+          assert call("GET", "/info")[0] == 200
+          sample = json.loads(Path("examples/forward.json").read_text())
+          status, result = call("POST", "/forward", sample)
+          assert status == 201 and result["volatility_7d"] > 0
+          status, page = call("GET", "/history?limit=1")
+          assert status == 200 and page["total"] == 1
+          assert page["items"][0]["id"] == result["id"]
+          assert call("DELETE", "/history")[0] == 401
+          status, auth = call("POST", "/token", {
+              "username": os.environ["ADMIN_USERNAME"],
+              "password": os.environ["ADMIN_PASSWORD"],
+          })
+          assert status == 200
+          assert call("DELETE", "/history", token=auth["access_token"]) == (
+              200, {"deleted": 1}
+          )
+          print("Docker/PostgreSQL: health, inference, persistence and JWT OK")
+          PY
+      - name: Clean up disposable test containers
+        if: always()
+        run: docker compose down -v

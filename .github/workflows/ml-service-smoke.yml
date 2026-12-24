@@ -62,7 +62,7 @@ jobs:
                   try:
                       if call("GET", "/health")[0] == 200:
                           return
-                  except (URLError, TimeoutError):
+                  except (URLError, OSError):
                       pass
                   time.sleep(1)
               raise RuntimeError("API did not become ready after restart")
